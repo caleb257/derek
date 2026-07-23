@@ -73,6 +73,20 @@ async function loadSeenFromSheet() {
     }));
     seen = new Set((res?.data?.values || []).slice(1).map(r => r[0]).filter(Boolean));
     seenSheetReady = true;
+    // Safety check: if Active Deals is nearly empty but Seen has many UIDs,
+    // the sheet was probably wiped — clear Seen to force reprocessing of all emails
+    if (seen.size > 5) {
+      const activeCheck = await sc(() => s.spreadsheets.values.get({
+        spreadsheetId: SHEET_ID, range: 'Active Deals!I2:I10'
+      })).catch(() => null);
+      const activeRows = (activeCheck?.data?.values || []).filter(r => r[0]);
+      if (activeRows.length < 3) {
+        console.log(`⚠️  Active Deals has ${activeRows.length} rows but Seen has ${seen.size} UIDs — sheet was wiped. Clearing Seen to force full rescan.`);
+        await sc(() => s.spreadsheets.values.clear({ spreadsheetId: SHEET_ID, range: 'Seen!A2:A' })).catch(() => {});
+        seen = new Set();
+        console.log('✅ Seen cleared — Derek will reprocess all emails on next poll');
+      }
+    }
     console.log(`📂 Loaded ${seen.size} seen IDs`);
   } catch (e) { console.error('loadSeen error:', e.message); }
 }
