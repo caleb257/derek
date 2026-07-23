@@ -781,11 +781,8 @@ async function initSheet() {
       spreadsheetId: SHEET_ID, range: 'Active Deals!A1',
       valueInputOption: 'RAW', requestBody: { values: [ACTIVE_HEADERS] }
     }));
-    // Also clear data rows — they're in wrong column order
-    // Reset seen so Derek reprocesses and writes fresh with correct layout
-    await sc(() => s.spreadsheets.values.clear({ spreadsheetId: SHEET_ID, range: 'Active Deals!A2:CV' }));
-    seen = new Set(); seenSheetReady = false;
-    console.log(`Headers fixed. Data cleared for reprocessing with correct column order.`);
+    // Header row fixed — data rows preserved (schema fix only, no data wipe)
+    console.log(`Headers fixed. Data rows preserved — no data cleared.`);
   } else {
     console.log(`Sheet active — col E="${colEval}" ✓`);
   }
@@ -886,11 +883,14 @@ async function processCheckboxes() {
   }
   if (!passed.length && !sold.length) return;
 
-  await sc(() => getSheets().spreadsheets.values.clear({ spreadsheetId: SHEET_ID, range: 'Active Deals!A:CZ' }));
-  await sc(() => getSheets().spreadsheets.values.update({
-    spreadsheetId: SHEET_ID, range: 'Active Deals!A1',
-    valueInputOption: 'RAW', requestBody: { values: keep }
-  }));
+  // Atomic write: only clear after confirming keep rows are ready
+  if (keep.length) {
+    await sc(() => getSheets().spreadsheets.values.clear({ spreadsheetId: SHEET_ID, range: 'Active Deals!A:CZ' }));
+    await sc(() => getSheets().spreadsheets.values.update({
+      spreadsheetId: SHEET_ID, range: 'Active Deals!A1',
+      valueInputOption: 'RAW', requestBody: { values: keep }
+    }));
+  }
   if (passed.length) {
     await sc(() => getSheets().spreadsheets.values.append({
       spreadsheetId: SHEET_ID, range: 'Deal Storage!A:A',
@@ -954,11 +954,14 @@ async function archiveExpired() {
   }
   if (!expired.length) return;
 
-  await sc(() => getSheets().spreadsheets.values.clear({ spreadsheetId: SHEET_ID, range: 'Active Deals!A:CZ' }));
-  await sc(() => getSheets().spreadsheets.values.update({
-    spreadsheetId: SHEET_ID, range: 'Active Deals!A1',
-    valueInputOption: 'RAW', requestBody: { values: active }
-  }));
+  // Atomic write: only clear after confirming active rows are ready
+  if (active.length) {
+    await sc(() => getSheets().spreadsheets.values.clear({ spreadsheetId: SHEET_ID, range: 'Active Deals!A:CZ' }));
+    await sc(() => getSheets().spreadsheets.values.update({
+      spreadsheetId: SHEET_ID, range: 'Active Deals!A1',
+      valueInputOption: 'RAW', requestBody: { values: active }
+    }));
+  }
   await sc(() => getSheets().spreadsheets.values.append({
     spreadsheetId: SHEET_ID, range: 'Deal Storage!A:A',
     valueInputOption: 'RAW', requestBody: { values: expired }
