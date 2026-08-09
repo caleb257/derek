@@ -1155,7 +1155,13 @@ async function poll() {
 
   try {
     client = await connectImap();
-    const lock = await client.getMailboxLock('INBOX');
+    for (const _folder of ['INBOX', 'Spam', 'Junk', 'INBOX.Spam', 'INBOX.Junk', 'Bulk Mail']) {
+    let lock;
+    try {
+      lock = await client.getMailboxLock(_folder);
+    } catch (_folderErr) {
+      continue; // folder doesn't exist, skip
+    }
 
     try {
       const since = new Date(Date.now() - 7*24*60*60*1000);
@@ -1447,7 +1453,8 @@ async function poll() {
           errors++;
         }
       }
-    } finally { lock.release(); }
+    } finally { if (lock) lock.release(); }
+  } // end folder loop
 
     // Flush seen ONCE at end of poll — not after every email
     await flushSeen();
