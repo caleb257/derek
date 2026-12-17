@@ -76,31 +76,58 @@ async function loadSeenFromSheet() {
     // Safety check: if Active Deals is nearly empty but Seen has many UIDs,
     // the sheet was probably wiped — clear Seen to force reprocessing of all emails
     if (seen.size > 5) {
-      const activeCheck = await sc(() => s.spreadsheets.values.get({
+      // NOTE: this used to call an undefined `s`. The read always failed, `activeRows` came back empty and
+      // Derek decided the sheet had been wiped on EVERY restart — dropping the whole Seen list and
+      // re-extracting a week of email (costly, and the long poll overlapped the next one -> duplicate rows).
+      // Only a read that actually succeeded may conclude the sheet was wiped.
+      const activeCheck = await sc(() => getSheets().spreadsheets.values.get({
         spreadsheetId: SHEET_ID, range: 'Active Deals!I2:I10'
       })).catch(() => null);
-      const activeRows = (activeCheck?.data?.values || []).filter(r => r[0]);
-      if (activeRows.length < 3) {
-        console.log(`⚠️  Active Deals has ${activeRows.length} rows but Seen has ${seen.size} UIDs — sheet was wiped. Clearing Seen to force full rescan.`);
-        await sc(() => s.spreadsheets.values.clear({ spreadsheetId: SHEET_ID, range: 'Seen!A2:A' })).catch(() => {});
-        seen = new Set();
-        console.log('✅ Seen cleared — Derek will reprocess all emails on next poll');
+      if (activeCheck) {
+        const activeRows = (activeCheck.data?.values || []).filter(r => r[0]);
+        if (activeRows.length < 3) {
+          console.log(`⚠️  Active Deals has ${activeRows.length} rows but Seen has ${seen.size} UIDs — sheet was wiped. Clearing Seen to force full rescan.`);
+          await sc(() => getSheets().spreadsheets.values.clear({ spreadsheetId: SHEET_ID, range: 'Seen!A2:A' })).catch(() => {});
+          seen = new Set();
+          console.log('✅ Seen cleared — Derek will reprocess all emails on next poll');
+        }
+      } else {
+        console.log('⚠️  Could not read Active Deals to sanity-check Seen — keeping Seen as it is');
       }
     }
     console.log(`📂 Loaded ${seen.size} seen IDs`);
   } catch (e) { console.error('loadSeen error:', e.message); }
 }
 
+// Seen keys: INBOX is a bare UID ("12345", exactly as stored before); every other folder is "Folder:uid".
+// Each IMAP folder numbers its mail from 1, so a bare UID from the Spam folder would collide with an INBOX UID —
+// the scan would skip spam-folder deals whose number happened to be in the inbox's Seen list.
+const seenKey = (folder, uid) => (folder === 'INBOX' ? String(uid) : `${folder}:${uid}`);
+function pruneSeen(set, maxPerFolder) {
+  const byFolder = new Map();
+  for (const k of set) {
+    const m = /^(?:(.*):)?(\d+)$/.exec(k);
+    if (!m) continue;                       // junk key — drop it
+    const f = m[1] || '';
+    if (!byFolder.has(f)) byFolder.set(f, []);
+    byFolder.get(f).push(Number(m[2]));
+  }
+  const out = new Set();
+  for (const [f, uids] of byFolder) {
+    uids.sort((a, b) => a - b);
+    for (const n of uids.slice(-maxPerFolder)) out.add(f ? `${f}:${n}` : String(n));
+  }
+  return out;
+}
+
 async function flushSeen() {
   if (!seenSheetReady || !seenDirty) return;
   try {
-    // Only keep the last 2000 UIDs — prune oldest to keep set lean
-    // UIDs are IMAP sequential so highest = newest
-    const seenArr = [...seen].map(Number).sort((a,b) => a-b);
-    if (seenArr.length > 2000) {
-      const pruned = seenArr.slice(-2000); // keep newest 2000
-      seen = new Set(pruned.map(String));
-      console.log(`🧹 Pruned seen set to ${seen.size} UIDs`);
+    // Keep only the newest 2000 UIDs PER FOLDER — UIDs only grow inside a folder, so highest = newest.
+    if (seen.size > 2000) {
+      const before = seen.size;
+      seen = pruneSeen(seen, 2000);
+      if (seen.size !== before) console.log(`🧹 Pruned seen set to ${seen.size} keys`);
     }
     const values = [['Email UID'], ...[...seen].map(uid => [uid])];
     await sc(() => getSheets().spreadsheets.values.clear({ spreadsheetId: SHEET_ID, range: 'Seen!A:A' }));
@@ -693,7 +720,7 @@ Return ONLY valid JSON array. No markdown.` }]
     console.error('Parse error:', e.message, '— retrying with simplified prompt...');
     // Retry once with a much simpler prompt focused on just key fields
     try {
-      const retry = await getAnthropic().messages.create({
+      const retry = await anthropic.messages.create({
         model: 'claude-haiku-4-5-20251001', max_tokens: 1000,
         messages: [{
           role: 'user',
@@ -1144,7 +1171,47 @@ async function connectImap(retries = 3) {
 }
 
 // ── MAIN POLL ─────────────────────────────────────────────────────────────────
+// Never run two polls at once. A poll can outlast the interval (a backlog, slow Sheets calls); the old setInterval
+// started a second poll on top of the first, both worked through the SAME unseen emails in lockstep, and the
+// sheet got two near-identical rows (0.4-0.8s apart) for every email they met at the same moment.
+let pollRunId = 0, pollRunning = false, pollStartedAt = 0;
+const POLL_STUCK_MS = 45 * 60 * 1000;   // a poll running this long is treated as dead
 async function poll() {
+  if (pollRunning && Date.now() - pollStartedAt < POLL_STUCK_MS) {
+    console.log(`⏳ Previous poll still running (${Math.round((Date.now() - pollStartedAt) / 1000)}s) — skipping this tick`);
+    return;
+  }
+  if (pollRunning) console.log('⚠️  Previous poll has been running over 45 min — starting a fresh one');
+  const myRun = ++pollRunId;
+  pollRunning = true; pollStartedAt = Date.now();
+  try { await pollOnce(); }
+  catch (e) { console.error('Poll crashed:', e.message); }
+  finally { if (pollRunId === myRun) pollRunning = false; }
+}
+
+// Junk-folder scanning: only a bounded number of unseen messages per poll (newest first).
+const SPAM_MAX_PER_POLL = parseInt(process.env.SPAM_MAX_PER_POLL || '40');
+let loggedMailFolders = false;
+// INBOX plus any junk/spam folders the mailbox really has. cPanel/Dovecot name them differently
+// ("INBOX.spam", "Spam", "Junk", "Bulk Mail"...), so ask the server instead of guessing blindly.
+async function mailFoldersToScan(client) {
+  try {
+    const boxes = await client.list();
+    const junk = boxes
+      .filter(b => b.path !== 'INBOX' && (b.specialUse === '\\Junk' || /(^|[./ ])(spam|junk|bulk)/i.test(b.path)))
+      .map(b => b.path);
+    if (!loggedMailFolders) {
+      console.log(`📂 Mail folders: ${boxes.map(b => b.path).join(', ')} → scanning: INBOX${junk.length ? ', ' + junk.join(', ') : ' (no junk folder found)'}`);
+      loggedMailFolders = true;
+    }
+    return ['INBOX', ...junk];
+  } catch (e) {
+    if (!loggedMailFolders) { console.log(`⚠️  Could not list mail folders (${e.message}) — using the default list`); loggedMailFolders = true; }
+    return ['INBOX', 'Spam', 'Junk', 'INBOX.Spam', 'INBOX.Junk', 'Bulk Mail'];
+  }
+}
+
+async function pollOnce() {
   console.log(`\n[${new Date().toLocaleTimeString()}] Polling...`);
   await processCheckboxes();
   await updateDaysActive();
@@ -1155,7 +1222,8 @@ async function poll() {
 
   try {
     client = await connectImap();
-    for (const _folder of ['INBOX', 'Spam', 'Junk', 'INBOX.Spam', 'INBOX.Junk', 'Bulk Mail']) {
+    for (const _folder of await mailFoldersToScan(client)) {
+    const _isInbox = _folder === 'INBOX';
     let lock;
     try {
       lock = await client.getMailboxLock(_folder);
@@ -1168,15 +1236,23 @@ async function poll() {
 
       // Phase 1: envelopes only — queue ALL new unseen emails for phase 2 screening
       // We never filter at envelope level for unknown senders — Haiku screens them in phase 2
-      const candidates = [];
+      let candidates = [];
       for await (const msg of client.fetch({ since }, { envelope: true, uid: true })) {
         const uid = String(msg.uid);
-        if (seen.has(uid)) continue;
+        const key = seenKey(_folder, uid);
+        if (seen.has(key)) continue;
         const subj = msg.envelope?.subject || '';
         const from = msg.envelope?.from?.[0]?.address || '';
-        candidates.push({ uid, subj, from });
+        candidates.push({ uid, key, subj, from });
       }
-      console.log(`${candidates.length} new email(s) to screen`);
+      // Junk folders: newest first and capped per poll, so the first scan of a big backlog drains over several
+      // polls instead of one enormous one (and the newest mail — where a fresh deal would be — always goes first).
+      if (!_isInbox && candidates.length > SPAM_MAX_PER_POLL) {
+        candidates.sort((a, b) => Number(b.uid) - Number(a.uid));
+        console.log(`  ${_folder}: ${candidates.length} unseen — taking the newest ${SPAM_MAX_PER_POLL} this poll`);
+        candidates = candidates.slice(0, SPAM_MAX_PER_POLL);
+      }
+      console.log(`${candidates.length} new email(s) to screen in ${_folder}`);
 
       // Phase 2: full body + extract
       for (const c of candidates) {
@@ -1264,13 +1340,17 @@ async function poll() {
 
           // Smart screening: known senders + strong keywords → skip Haiku entirely
           // Everyone else gets a fast Haiku YES/NO check (~$0.0001 each)
-          const fastPass = isDealEmail(c.subj, c.from);
+          // The fast pass is a very broad keyword net (any "home", "price", "sale", "tampa"...). Fine for the inbox,
+          // but junk folders are full of spam that would sail through it and cost a full extraction each — so there
+          // only known wholesalers and Podio skip the cheap YES/NO screen.
+          const fastPass = _isInbox ? isDealEmail(c.subj, c.from)
+            : (knownSenders.has(c.from) || PODIO_DOMAINS.some(d => (c.from || '').toLowerCase().includes(d)));
           if (!fastPass) {
             console.log(`  🤖 Haiku screening: "${c.subj}" from ${c.from}`);
             const isDeal = await isActuallyADeal(c.from, c.subj, rawBody);
             if (!isDeal) {
               console.log(`  ⏩ Not a deal — skipping`);
-              seen.add(c.uid); seenDirty = true;
+              seen.add(c.key); seenDirty = true;
               await new Promise(r => setTimeout(r, 200));
               continue;
             }
@@ -1433,7 +1513,7 @@ async function poll() {
             }
           }
 
-          seen.add(c.uid); seenDirty = true;
+          seen.add(c.key); seenDirty = true;
           await new Promise(r => setTimeout(r, 500));
         } catch (e) {
           console.error(`  Error UID ${c.uid}:`, e.message);
@@ -1551,21 +1631,15 @@ const POLL_MS = parseInt(process.env.POLL_INTERVAL || '300000');
 console.log(`🤙 Derek | ${process.env.IMAP_USER} | every ${POLL_MS/60000}min`);
 console.log(`Days Active col: ${colLetter(COL['Days Active'])} | Address col: ${colLetter(COL['Address'])} | Asking col: ${colLetter(COL['Asking Price'])}`);
 
+// Boot: set up the sheet, load what Derek has already seen, start polling.
+// Removed from this chain: clearRecentFromSeen(150) (it dropped the 150 OLDEST seen UIDs, not failed ones, so every
+// restart re-extracted mail Derek had already handled), and loadUrbanIntel()/clearStuckUIDs(), which were never
+// defined and threw "Init error" on every start.
+let pollTimer = null;
+const startPolling = () => { if (pollTimer) return; poll(); pollTimer = setInterval(poll, POLL_MS); };
 initSheet()
   .then(() => loadSeenFromSheet())
-  .then(() => {
-    // Clear the most recent UIDs so failed extractions get retried
-    // Dupe detection prevents re-writing already-saved deals
-    clearRecentFromSeen(150); // clear top 150 most recent UIDs
-    return loadKnownSenders();
-  })
+  .then(() => loadKnownSenders())
   .then(() => backfillWholesalerDirectory())
-  .then(() => loadUrbanIntel()) // pull Urban's market/wholesaler intelligence
-  .then(() => clearStuckUIDs())
-  .then(() => {
-    poll();
-    setInterval(poll, POLL_MS);
-    // Refresh Urban intel every 6 hours
-    setInterval(loadUrbanIntel, 6 * 60 * 60 * 1000);
-  })
-  .catch(e => { console.error('Init error:', e.message); poll(); setInterval(poll, POLL_MS); });
+  .then(() => startPolling())
+  .catch(e => { console.error('Init error:', e.message); startPolling(); });
